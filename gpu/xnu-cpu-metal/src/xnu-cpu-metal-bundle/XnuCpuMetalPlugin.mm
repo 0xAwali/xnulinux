@@ -2677,8 +2677,13 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
         const char *e = getenv("XNU_CPU_METAL_FORCE_NOCOPY_FALLBACK");
         sForceNoCopyFallback = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
+    // Only import caller memory directly via VK_EXT_external_memory_host when the
+    // caller supplies a deallocator (transferring exclusive ownership until dealloc).
+    // With deallocator == nil, callers such as CoreAnimation can unmap `pointer`
+    // while in-flight command buffers are still executing in lavapipe (causing
+    // EXC_BAD_ACCESS in util_copy_box).
     void *ctx = (!sForceNoCopyFallback && deallocator) ? (__bridge_retained void *)[deallocator copy] : nullptr;
-    Xm2vBuffer *b = sForceNoCopyFallback ? nullptr :
+    Xm2vBuffer *b = (sForceNoCopyFallback || !deallocator) ? nullptr :
         xm2v_buffer_new_no_copy_dealloc(gXm2vDevice, pointer, length, opts,
                                         ctx ? xcmBufferDeallocCallback : nullptr, ctx);
     if (!b) {
@@ -4001,6 +4006,21 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
             setenv("LP_NUM_THREADS", buf, 0);
         }
     };
+
+    // Diagnostics (XNU_CPU_METAL_TRACE, metal2vulkan's METAL2VULKAN_* logs, Mesa's) go to stderr, which launchd gives a
+    // daemon as /dev/null: XNU_CPU_METAL_STDERR=<path> appends them to <path>.<pid> instead.
+    if (const char *path = xcmEnv("XNU_CPU_METAL_STDERR"); path && path[0]) {
+        char file[600];
+        int n = snprintf(file, sizeof(file), "%s.%d", path, (int)getpid());
+        if (n > 0 && (size_t)n < sizeof(file)) {
+            int fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                fflush(stderr);
+                if (dup2(fd, STDERR_FILENO) >= 0) setvbuf(stderr, nullptr, _IOLBF, 0);
+                if (fd != STDERR_FILENO) close(fd);
+            }
+        }
+    }
 
     if (!customDriver && !useVenus) configureLavapipeEnv();
 
