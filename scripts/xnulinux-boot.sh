@@ -130,8 +130,13 @@ if [ "$GPU" = remote ]; then
   bash gpu/xnu-m2v-remote/build.sh relay
   sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}"
   DRM_READY=0
+  DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)	# this start's lines, not an earlier one's
   for _ in $(seq 1 50); do
-    if sudo journalctl -u xnudrmd -q --no-pager --since "-20s" 2>/dev/null | grep "xm2v-relay: serving" >/dev/null; then DRM_READY=1; break; fi
+    if [ -n "$DRM_INV" ] && sudo journalctl _SYSTEMD_INVOCATION_ID="$DRM_INV" -q --no-pager 2>/dev/null | grep "xm2v-relay: serving" >/dev/null; then
+      DRM_READY=1; break
+    fi
+    DRM_STATE=$(systemctl show -p ActiveState --value xnudrmd 2>/dev/null || true)
+    [ "$DRM_STATE" = active ] || [ "$DRM_STATE" = activating ] || break
     sleep 0.1
   done
   [ "$DRM_READY" = 1 ] || { echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2; sudo systemctl stop xnudrmd 2>/dev/null || true; exit 1; }
