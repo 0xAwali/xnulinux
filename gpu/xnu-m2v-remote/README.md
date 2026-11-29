@@ -34,6 +34,8 @@ gets no Metal device (and the reason from `xm2v_last_error`); it never turns to 
   process). It listens on 127.0.0.1 unless given an address.
 - `relay.c`: `xm2v-relay HOST PORT` on the Linux host, as root, in `xnudrmd`'s place on `/dev/xnu-hostcall`.
 - `t2.c`, `t2.metal`: buffers both ways, textures and pipelines, against the real library or the remote one.
+  `t3.c`: what a caller may do that is easy to get wrong here (a status asked before the wait, part of a texture's
+  rows, a compressed texture's blocks, a null handle to unbind, the renderer dying); the real library passes it too.
   `mt.m`: a triangle through Metal in the hosted system (with `gpu/xnu-cpu-metal/test/tri.metal`'s library).
 
 ## Build
