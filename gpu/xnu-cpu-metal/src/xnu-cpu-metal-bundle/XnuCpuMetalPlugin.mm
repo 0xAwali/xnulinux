@@ -366,6 +366,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     NSUInteger _iosurfacePlane;
     uint32_t _iosurfaceSeed;
     BOOL _iosurfaceSyncedIn;
+    BOOL _iosurfaceInPlace;   // the GPU works on the surface's own pages: nothing to copy either way
     BOOL _iosurfaceIsYCbCrBacking;
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
@@ -579,7 +580,7 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 }
 
 - (void)syncFromIOSurfaceIfNeeded {
-    if (!_iosurface || !_handle) return;
+    if (!_iosurface || !_handle || _iosurfaceInPlace) return;
     // The surface's last writer drew through this texture and has not written the pixels back yet: the texture is ahead of
     // the surface, there is nothing to take from it and no reason to wait for the GPU.
     id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
@@ -612,7 +613,7 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 }
 - (void)syncToIOSurface {
     @synchronized(self) {
-        if (!_iosurface || !_handle) return;
+        if (!_iosurface || !_handle || _iosurfaceInPlace) return;
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;
@@ -798,6 +799,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
         view->_iosurfacePlane = _iosurfacePlane;
         view->_iosurfaceSeed = _iosurfaceSeed;
         view->_iosurfaceSyncedIn = _iosurfaceSyncedIn;
+        view->_iosurfaceInPlace = _iosurfaceInPlace;
     }
     if (view && _buffer && levelRange.location == 0 && sliceRange.location == 0) {
         view->_buffer = _buffer;
@@ -3006,6 +3008,85 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     }
     return t ? [[XcmTexture alloc] initWithHandle:t device:self descriptor:desc] : nil;
 }
+// The buffer over a surface's pages, kept for a second after its last use: a window server makes a texture of the same
+// surface again and again, and each import is a round trip to the host.
+struct XcmSurfaceBacking { XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; };
+static const uint64_t kSurfaceBackingKeepNs = 1000000000ull;
+static std::mutex gSurfaceBackingLock;
+static std::unordered_map<uint32_t, XcmSurfaceBacking> gSurfaceBackings;
+static bool gSurfaceBackingSweep;
+
+static void xcmSweepSurfaceBackings() {
+    std::vector<XcmSurfaceBacking> gone;
+    {
+        std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (auto it = gSurfaceBackings.begin(); it != gSurfaceBackings.end();) {
+            if (now - it->second.used >= kSurfaceBackingKeepNs) { gone.push_back(it->second); it = gSurfaceBackings.erase(it); }
+            else ++it;
+        }
+        gSurfaceBackingSweep = !gSurfaceBackings.empty();
+        if (gSurfaceBackingSweep)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSurfaceBackingKeepNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ xcmSweepSurfaceBackings(); });
+    }
+    for (auto &g : gone) CFRelease(g.surface);
+}
+
+// nil where the device does not import the pages
+static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root, size_t size) {
+    std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto it = gSurfaceBackings.find(IOSurfaceGetID(surface));
+    if (it != gSurfaceBackings.end()) {
+        if (it->second.root == root && it->second.size == size) { it->second.used = now; return it->second.buffer; }
+        CFRelease(it->second.surface);
+        gSurfaceBackings.erase(it);
+    }
+    Xm2vBuffer *bh = xm2v_buffer_new_no_copy(gXm2vDevice, root, size, MTLResourceStorageModeShared);
+    if (!bh) return nil;
+    if (!xm2v_buffer_imported(bh)) { xm2v_buffer_release(bh); return nil; }
+    XcmBuffer *buffer = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
+    CFRetain(surface);
+    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now };
+    if (!gSurfaceBackingSweep) {
+        gSurfaceBackingSweep = true;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSurfaceBackingKeepNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ xcmSweepSurfaceBackings(); });
+    }
+    return buffer;
+}
+
+// A texture over the surface's own pages; nil where the device does not import them.
+static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
+    uint8_t *root = (uint8_t *)IOSurfaceGetBaseAddress(surface);
+    size_t alloc = IOSurfaceGetAllocSize(surface), page = (size_t)getpagesize();
+    size_t planes = IOSurfaceGetPlaneCount(surface);
+    uint8_t *base = planes ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane) : root;
+    size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    if (!root || !alloc || ((uintptr_t)root & (page - 1)) || (planes && plane >= planes) || base < root) return nil;
+    XcmBuffer *backing = xcmSurfaceBacking(self, surface, root, (alloc + page - 1) & ~(page - 1));
+    if (!backing) return nil;
+    Xm2vBuffer *bh = backing->_handle;
+    MTLTextureDescriptor *copy = [desc copy];
+    copy.storageMode = MTLStorageModeShared;
+    Xm2vTextureDesc td;
+    xcmFillTextureDesc(copy, td);
+    Xm2vTexture *t = xm2v_buffer_new_texture_with_iosurface_plane(bh, &td, (uint64_t)(base - root), bpr, planes > 1);
+    if (!t) {
+        if (xcmTraceOn()) fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages: %s\n", xm2v_last_error() ?: "?");
+        return nil;
+    }
+    XcmTexture *tex = [[XcmTexture alloc] initWithHandle:t device:self descriptor:copy];
+    if (!tex) return nil;
+    CFRetain(surface);
+    tex->_buffer = backing;
+    tex->_iosurface = surface;
+    tex->_iosurfacePlane = plane;
+    tex->_iosurfaceInPlace = YES;
+    return tex;
+}
+
 static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
     if (xcmTraceOn()) fprintf(stderr, "XCM enter newTextureIOSurface desc=%p surf=%p plane=%lu\n", (__bridge void *)desc, surface, (unsigned long)plane);
     if (!gXm2vDevice || !desc) return nil;
@@ -3081,6 +3162,10 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
                 }
             }
         }
+    }
+    if (surface) {
+        XcmTexture *over = xcmNewTextureOverIOSurface(self, desc, surface, plane);
+        if (over) return over;
     }
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
