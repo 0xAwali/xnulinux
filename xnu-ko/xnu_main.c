@@ -289,6 +289,18 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
+/* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
+static char *serial, *dram_type, *dram_vendor, *disk_medium;
+module_param(serial, charp, 0444);
+module_param(dram_type, charp, 0444);
+module_param(dram_vendor, charp, 0444);
+module_param(disk_medium, charp, 0444);
+/*
+ * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
+ * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
+ */
+static unsigned long ecid;
+module_param(ecid, ulong, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -1339,7 +1351,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	logkv("xnu: XNU CPUs", (u64_t)cpus);
 
 	adt_init(&a, base_va + off_dt, 0x40000);
-	adt_node(&a, 3, 7);				/* / */
+	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0), 7);	/* / */
 	adt_prop_str(&a, "name", "device-tree");
 	{	/* the platform's own name, then the model: user space's product type (MobileGestalt) comes from this list */
 		static char compat[96];
@@ -1353,6 +1365,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		adt_prop(&a, "compatible", compat, n);
 	}
 	adt_prop_str(&a, "model", model);
+	if (serial && serial[0]) adt_prop_str(&a, "serial-number", serial);
 	if (root_uuid && x_strlen(root_uuid) == 36) {
 		static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
 		    "<dict><key>UUID</key><string>", post[] = "</string></dict></dict>";
@@ -1361,13 +1374,17 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
-	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
+	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
+	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
+	if (dram_type && dram_type[0]) adt_prop_str(&a, "dram-type", dram_type);
+	if (dram_vendor && dram_vendor[0]) adt_prop_str(&a, "dram-vendor", dram_vendor);
+	if (disk_medium && disk_medium[0]) adt_prop_str(&a, "disk-medium-type", disk_medium);
 	adt_prop(&a, "random-seed", seed, sizeof(seed));
 	adt_prop_str(&a, "firmware-version", "xnulinux-m2");
 	adt_prop_u32(&a, "debug-enabled", 1);
@@ -1391,7 +1408,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
 	adt_prop_u32(&a, "chip-id", 0xfe00);
 	adt_prop_u32(&a, "board-id", 0x20);
-	adt_prop_u64(&a, "unique-chip-id", 0x0000584e554c4e58ULL);
+	adt_prop_u64(&a, "unique-chip-id", ecid ? ecid : 0x0000584e554c4e58ULL);
 	adt_prop_u32(&a, "chip-epoch", 0);
 	adt_prop_u32(&a, "security-domain", 1);
 	adt_prop_u32(&a, "certificate-production-status", 0);
@@ -1439,7 +1456,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
-	adt_node(&a, 4 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*
 	 * MobileGestalt's product type in sandboxed processes: their profiles let them read only these two /product
@@ -1448,6 +1465,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "sub-product-type", model);
 	adt_prop_str(&a, "unique-model", model);
 	adt_prop_str(&a, "product-name", "xnulinux");
+	/* MobileGestalt's device identifier: chip-id and unique-chip-id, as on a Mac */
+	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */
