@@ -17,7 +17,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 | Now | Replace with |
 |---|---|
 | Done: `linux64_abi.h` shared by both sides: named calls (`enum linux64_call`), one request struct per call, `LINUX64_ABI_VERSION`; xnu.ko logs a call it does not know and goes on | Check the version at load (XNU exports it) |
-| Console input, input events, framebuffer: host files appended to or dumped on a timer (`console_in=`, `input_in=`, `fb_dump=`) | Character devices from fki.ko (`/dev/xnu/console`, `/dev/xnu/input`, `/dev/xnu/fb` with mmap), so a host program talks to them like any device |
+| Done: console input is a character device from fki.ko (`/dev/xnu-chan0`, FKI's byte channel 0), which a host program writes like any device. Input events and the framebuffer are still host files appended to or dumped on a timer (`input_in=`, `fb_dump=`) | Character devices for those too (the framebuffer with mmap) |
 | Module parameters from bring-up (`mode`, `kmax`, `idle_max`, `ramdisk`, `hostdisk`; `stop` is gone, `kmax`/`idle_max` default to no limit) | Drop the rest; the run ends when XNU halts |
 
 ## 3. Boot and the system disk
@@ -26,9 +26,9 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 |---|---|
 | `mk-macvm-disk.sh` merges the OS cryptex into the sealed System volume (breaks the seal) | Graft the OS and App cryptexes at boot as macOS does (`graftdmg`), so the System volume stays sealed and an OS update replaces only the cryptex |
 | `kc-amfi-platform.py` patches AMFI's expected platform version in the kernel collection | Build the collection from the same macOS build as the disk (one version source), no byte patching |
-| `amfi_get_out_of_my_way=1`, `lp-sip0=0x802`, `kern.memorystatus_highwater_enabled=0` | Keep SIP/AMFI on; sign our plugin and kexts (ad-hoc trust cache of our own), only the unauthenticated-root bit stays |
+| `amfi_get_out_of_my_way=1`, `lp-sip0=0x802`, `kern.memorystatus_highwater_enabled=0` | Keep SIP/AMFI on; sign our plugin and kexts (ad-hoc trust cache of our own), only the unauthenticated-root bit stays. Until then TCC's file protections are off (the Sandbox kext drops its app protection policy under `amfi_get_out_of_my_way`, `docs/hosted-service.md` §5) |
 | `/chosen` UUIDs passed by hand (`root_uuid=`, `preboot_uuid=`) | Read from the disk's APFS container at load (xnu.ko or a host tool), no manual parameters (step one done: `mk-macvm-disk.sh` writes them to `mac.conf`, `xnulinux-boot.sh` reads it) |
-| Fixed `carve_base=0x400000000` with `nokaslr` so Linux's arm64 EFI stub does not place the kernel image inside the carve-out before `mem=15G` takes effect | Have `fki` choose the carve-out dynamically at load from the actual memory map (avoiding the kernel image and reserved regions), then re-enable KASLR |
+| Fixed `carve_base` (`0x200000000` in a 16 GB VM) with `nokaslr` so Linux's arm64 EFI stub does not place the kernel image inside the carve-out before `mem=` takes effect | Have `fki` choose the carve-out dynamically at load from the actual memory map (avoiding the kernel image and reserved regions), then re-enable KASLR |
 
 ## 4. Scripts and tests
 
@@ -37,7 +37,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 | ~30 scripts; the boot runs from `xnulinux-boot.sh` (builds, checks, retries, GPU bridge; the bisecting `vm-m2-kbisect.sh` is gone); several have fixed `sleep`s and host-specific defaults | One driver (`xnulinux` CLI): `build`, `disk`, `boot`, `console`, `screenshot`, `test`; configuration in one file |
 | HFS+ route scripts (`mk-fulldisk.sh`, `vm-sysdisk-*`, `vm-mk-sysdisk.sh`, `vm-m2-*`, `run-poc.sh`) | Removed (done: APFS route only) |
 | `tools/hosted/tests/t*.sh`, `af*.sh`: one-off probes (removed) | A test suite with expected results: boot to desktop, Safari/Chrome page load (screenshot compare), `xcodebuild` of a pinned project, Metal unit tests |
-| Done: CI (`.github/workflows/modules.yml`) builds fki.ko and xnu.ko on arm64 Ubuntu against the newest generic kernel headers and checks every source file for an SPDX line | Also: XNU + collection build (x86_64 Linux works with the DroidVM toolchain), GPU plugin host tests on macOS |
+| Done: CI (`.github/workflows/modules.yml`) builds fki.ko and xnu.ko on arm64 Ubuntu against the newest generic kernel headers and checks every source file for an SPDX line; `xnu-ko-loader.yml` runs xnu.ko's loader in user space under AddressSanitizer on images the test makes (`xnu-ko/test/run.sh`) | Also: XNU + collection build (x86_64 Linux works with the DroidVM toolchain), GPU plugin host tests on macOS |
 
 ## 5. GPU
 
@@ -48,7 +48,10 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 The DRM bridge: a Mesa Vulkan driver built for Darwin runs in the macOS process; its DRM calls go to an IOKit user client
 (`kexts/XnuDrm`) and through FKI to the Linux DRM device. Buffer objects are Linux pages mapped straight into the macOS task
 (same physical memory, no copies). On an Apple Silicon host the Linux DRM device is virtio-gpu with Venus (krunkit:
-Venus → MoltenVK → Metal on the host GPU); on a Linux machine with its own GPU it is that GPU's driver.
+Venus → MoltenVK → Metal on the host GPU). On a Linux machine with its own GPU there is no virtio-gpu: `xnudrmd` is the
+virtio-gpu device itself, serving the same client from virglrenderer's Venus on the machine's Vulkan driver
+(`gpu/xnu-drm/xnudrmd_virgl.c`). On a DGX Spark the hosted macOS gets `Virtio-GPU Venus (NVIDIA GB10)`: the compute
+test and a Metal compute kernel read back correct results and WindowServer composites through it (not yet measured).
 
 ### Status of the bridge
 
@@ -99,5 +102,5 @@ records, hosted, the caller where interrupts are re-enabled for kernel samples.
 
 | Now | Replace with |
 |---|---|
-| 4 KB VM pages: four times the page faults of a native (16 KB) macOS; process spawn about 3x | `vm16k=1` (16 KB VM pages over the 4 KB granule, XNU's PAGE_RATIO 4) boots to the desktop with a quarter of the faults, but WindowServer aborts once per boot waiting in `MTLRegisterDevices`, and a boot has hung once in early VM setup: fix both, then make it the default |
+| Done: 16 KB VM pages by default (`xnu.ko vm16k=1`, over the 4 KB granule, XNU's PAGE_RATIO 4): a quarter of the page faults, the desktop ~30% sooner, fork 2-3x faster than 4 KB; the WindowServer abort it seemed to cause was a start-up race with `xnudrmd` (fixed), and the early hang seen once did not come back in ~30 boots | The host's own 16 KB granule (a 16 KB Linux kernel) for the TLB reach native macOS has: memory-bound code is still up to 1.6x slower |
 | The system disk keeps hardware daemons that crash or retry without their hardware | No crash reports after a boot: each crashing daemon fixed (a stand-in service or property) or disabled with a reason |
